@@ -108,13 +108,41 @@ public class ArkivStateSyncTests
     }
 
     [Test]
-    public void Peer_database_exchange_requires_operator_opt_in()
+    public void State_sync_from_peers_and_serving_state_are_off_by_default()
     {
         ArkivConfig config = new();
         using (Assert.EnterMultipleScope())
         {
             Assert.That(config.AllowUnverifiedStateSync, Is.False);
             Assert.That(config.ServeState, Is.False);
+        }
+    }
+
+    /// <summary>
+    /// Without <see cref="IArkivConfig.AllowUnverifiedStateSync"/> the runner does nothing, even in state sync mode with
+    /// no state reported and a trusted peer serving a copy: it ends without asking any peer, fetching or installing.
+    /// </summary>
+    [Test]
+    [Platform(Exclude = "MacOsX")] // GetDriveInfos lists no drives on macOS
+    public async Task Without_the_opt_in_the_runner_asks_no_peer_and_installs_nothing()
+    {
+        using ArkivChain server = ServingAt(20, out ArkivStoreCopy copy);
+        IArkivSyncPeer peer = Serving(server, copy);
+        TrustedNodesManager trustedNodes = await Trusting(TestItem.PublicKeyA);
+        using ArkivChain node = Joiner("node", new MemDb());
+        (ulong, Hash256) before = node.Head;
+        ITreeSyncStore store = Substitute.For<ITreeSyncStore>();
+
+        using CancellationTokenSource timeout = new(TimeSpan.FromSeconds(30));
+        await Runner(node, new ArkivConfig { Enabled = true }, Pool(SyncPeer(TestItem.PublicKeyA, peer)), trustedNodes, RabdiFixture.BlockTreeOver(_tree), store)
+            .Run(timeout.Token);
+
+        using (Assert.EnterMultipleScope())
+        {
+            Assert.That(timeout.IsCancellationRequested, Is.False, "the runner ended");
+            Assert.That(peer.ReceivedCalls(), Is.Empty, "no peer asked");
+            Assert.That(store.ReceivedCalls(), Is.Empty, "nothing synced");
+            Assert.That(node.Head, Is.EqualTo(before), "nothing installed");
         }
     }
 
@@ -1595,6 +1623,74 @@ public class ArkivStateSyncTests
         }
     }
 
+    /// <summary>
+    /// A trusted peer names the files of its copy. A file that would land outside the download directory, by a path
+    /// that climbs out of it or by a rooted one, refuses the copy before any chunk is asked for or any file written, and
+    /// the runner goes on polling.
+    /// </summary>
+    [TestCase(true, TestName = "A_copy_naming_a_file_outside_the_download_directory_is_refused(a path that climbs out)")]
+    [TestCase(false, TestName = "A_copy_naming_a_file_outside_the_download_directory_is_refused(a rooted path)")]
+    [Platform(Exclude = "MacOsX")] // GetDriveInfos lists no drives on macOS
+    public async Task A_copy_naming_a_file_outside_the_download_directory_is_refused(bool climbsOut)
+    {
+        using ArkivChain server = ServingAt(20, out ArkivStoreCopy copy);
+        TrustedNodesManager trustedNodes = await Trusting(TestItem.PublicKeyA);
+        using ArkivChain node = Joiner("node", new MemDb());
+        (ulong, Hash256) before = node.Head;
+        string outside = climbsOut
+            ? Path.Combine(Path.GetDirectoryName(node.IncomingStoreDirectory)!, "outside")
+            : Path.Combine(_directory, "outside");
+        string named = climbsOut ? Path.Combine("..", "outside") : outside;
+        IArkivSyncPeer peer = Serving(server, copy);
+        peer.GetStoreManifest(Arg.Any<ulong>(), Arg.Any<CancellationToken>())
+            .Returns(_ => new StoreManifestMessage { Number = copy.Number, Hash = copy.Hash, Files = [(named, copy.Files[0].Size), .. copy.Files.Skip(1)] });
+
+        await RunUntil(Runner(node, Joining(), Pool(SyncPeer(TestItem.PublicKeyA, peer)), trustedNodes), () => Calls(peer, nameof(IArkivSyncPeer.GetStoreManifest)) >= 2);
+
+        using (Assert.EnterMultipleScope())
+        {
+            Assert.That(Calls(peer, nameof(IArkivSyncPeer.GetStoreChunk)), Is.Zero, "nothing asked for");
+            Assert.That(File.Exists(outside), Is.False, "nothing written outside the download directory");
+            Assert.That(node.Head, Is.EqualTo(before), "nothing installed");
+        }
+    }
+
+    /// <summary>
+    /// Nethermind's forward sync starts after its sync pivot, so a copy is taken only of a block past it: a copy of the
+    /// block after the pivot is installed, and a copy of the pivot itself is asked for nothing.
+    /// </summary>
+    [TestCase(19UL, true, TestName = "A_copy_is_taken_only_past_the_sync_pivot(the block after it)")]
+    [TestCase(20UL, false, TestName = "A_copy_is_taken_only_past_the_sync_pivot(the pivot itself)")]
+    [Platform(Exclude = "MacOsX")] // GetDriveInfos lists no drives on macOS
+    public async Task A_copy_is_taken_only_past_the_sync_pivot(ulong pivot, bool taken)
+    {
+        using ArkivChain server = ServingAt(20, out ArkivStoreCopy copy);
+        IArkivSyncPeer peer = Serving(server, copy);
+        TrustedNodesManager trustedNodes = await Trusting(TestItem.PublicKeyA);
+        using ArkivChain node = Joiner("node", new MemDb());
+        (ulong, Hash256) before = node.Head;
+        IBlockTree tree = RabdiFixture.BlockTreeOver(_tree);
+        tree.SyncPivot.Returns((pivot, B((int)pivot).Hash!));
+        ArkivStateSyncRunner runner = Runner(node, Joining(), Pool(SyncPeer(TestItem.PublicKeyA, peer)), trustedNodes, tree, Substitute.For<ITreeSyncStore>());
+
+        if (taken)
+        {
+            using CancellationTokenSource timeout = new(TimeSpan.FromMinutes(1));
+            await runner.Run(timeout.Token);
+            Assert.That(timeout.IsCancellationRequested, Is.False, "the runner finished");
+        }
+        else
+        {
+            await RunUntil(runner, () => Calls(peer, nameof(IArkivSyncPeer.GetStoreManifest)) >= 2);
+        }
+
+        using (Assert.EnterMultipleScope())
+        {
+            Assert.That(Calls(peer, nameof(IArkivSyncPeer.GetStoreChunk)), Is.EqualTo(taken ? Chunks(copy) : 0));
+            Assert.That(node.Head, Is.EqualTo(taken ? (20UL, B(20).Hash!) : before));
+        }
+    }
+
     /// <summary>A sync mode selector whose mode a test sets; each change is announced as the node's selector announces it.</summary>
     private sealed class SettableSelector(SyncMode mode) : ISyncModeSelector
     {
@@ -1927,6 +2023,47 @@ public class ArkivStateSyncTests
         using (Assert.EnterMultipleScope())
         {
             Assert.That(() => node.InstallStore(B(19).Header, static _ => Keccak.Zero), Throws.TypeOf<InvalidDataException>());
+            Assert.That(node.Head, Is.EqualTo((1UL, B(1).Hash)));
+            Assert.That(NativeTag(node), Is.EqualTo(oldNativeTag));
+            Assert.That(node.Execute(B(2), commit: true).StateRoot, Is.EqualTo(B(2).StateRoot));
+        }
+    }
+
+    /// <summary>
+    /// The install compares the copy's head commit with the header on each count alone, before the store is swapped. Block
+    /// 20's copy offered as its sibling (the same GolemDB root under another hash) matches the root and not the tag; offered
+    /// under block 20's hash with another root in the header, it matches the tag and not the root. Each is refused, and the
+    /// node keeps its store and head.
+    /// </summary>
+    [TestCase(true, TestName = "A_copy_is_refused_unless_both_its_tag_and_its_root_are_the_headers(the root matches, the tag is another block's)")]
+    [TestCase(false, TestName = "A_copy_is_refused_unless_both_its_tag_and_its_root_are_the_headers(the tag matches, the root does not)")]
+    public void A_copy_is_refused_unless_both_its_tag_and_its_root_are_the_headers(bool rootMatches)
+    {
+        using ArkivChain server = Open("server");
+        for (int n = 1; n <= 20; n++) server.Execute(B(n), commit: true);
+        ArkivStoreCopy copy = WaitForCopy(server, 20);
+        BlockHeader offered;
+        if (rootMatches)
+        {
+            Block sibling = RabdiFixture.Sibling(B(20));
+            _tree[sibling.Hash!] = sibling;
+            offered = sibling.Header;
+        }
+        else
+        {
+            offered = B(20).Header.Clone();
+            offered.StateRoot = Keccak.Compute("another GolemDB root");
+        }
+
+        using ArkivChain node = Open("node");
+        node.Execute(B(1), commit: true);
+        Hash256 oldNativeTag = NativeTag(node);
+        _ = Fetch(server, copy, node.IncomingStoreDirectory);
+        using (Assert.EnterMultipleScope())
+        {
+            Assert.That((offered.StateRoot == B(20).StateRoot, offered.Hash == B(20).Hash), Is.EqualTo((rootMatches, !rootMatches)), "one count matches");
+            Assert.That(() => node.InstallStore(offered, static _ => Keccak.Zero),
+                Throws.TypeOf<InvalidDataException>().With.Message.StartsWith("Arkiv: state-sync store's head is block"), "refused before the swap");
             Assert.That(node.Head, Is.EqualTo((1UL, B(1).Hash)));
             Assert.That(NativeTag(node), Is.EqualTo(oldNativeTag));
             Assert.That(node.Execute(B(2), commit: true).StateRoot, Is.EqualTo(B(2).StateRoot));
