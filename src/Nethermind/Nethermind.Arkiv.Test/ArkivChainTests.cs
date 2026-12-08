@@ -1471,34 +1471,73 @@ public class ArkivChainTests
         }
     }
 
+    /// <summary>
+    /// The archive answers an entity as of a past block with what the last block at or before it that touched the
+    /// entity left: its snapshot, or nothing once it was deleted or expired; before its first touch it is not found.
+    /// Every entity the chain touches, among them one updated after its creation and one deleted or expired after it,
+    /// is asked at each block that touched it and at the blocks just before and after. At the head, the archive and
+    /// GolemDB agree on whether the first entity and those two exist.
+    /// </summary>
     [Test]
     public void Entity_history_answers_at_every_past_block()
     {
         using ArkivChain chain = Open();
-        Dictionary<Hash256, ulong> touchedAt = [];
+        Dictionary<Hash256, List<(ulong Number, byte[]? Json)>> touches = [];
         foreach (Block block in RabdiFixture.Blocks)
         {
             ArkivBlockResult result = chain.Execute(block, commit: true);
-            foreach (ArkivEntitySnapshot snapshot in result.Entities) touchedAt.TryAdd(snapshot.Key, block.Number);
+            foreach (ArkivEntitySnapshot snapshot in result.Entities)
+            {
+                if (!touches.TryGetValue(snapshot.Key, out List<(ulong Number, byte[]? Json)>? touched)) touches[snapshot.Key] = touched = [];
+                touched.Add((block.Number, snapshot.Json));
+            }
         }
-        Assert.That(touchedAt, Is.Not.Empty);
-
-        (Hash256 key, ulong created) = touchedAt.First();
-        Assert.That(chain.EntityAt(key, created - 1).Found, Is.False, "nothing touched it before it was created");
-        (bool found, JsonElement? entity) = chain.EntityAt(key, created);
+        ulong head = chain.Head.Number;
+        Hash256? updated = touches.FirstOrDefault(t => t.Value.Count(s => s.Json is not null) >= 2).Key;
+        Hash256? removed = touches.FirstOrDefault(t => t.Value[0].Json is not null && t.Value.Skip(1).Any(s => s.Json is null)).Key;
         using (Assert.EnterMultipleScope())
         {
-            Assert.That(found, Is.True);
-            Assert.That(entity!.Value.GetProperty("key").GetString(), Is.EqualTo(key.ToString()).IgnoreCase);
+            Assert.That(updated, Is.Not.Null, "an entity is updated after its creation");
+            Assert.That(removed, Is.Not.Null, "an entity is deleted or expires after its creation");
         }
+
+        int asked = 0;
+        List<string> wrong = [];
+        foreach ((Hash256 key, List<(ulong Number, byte[]? Json)> touched) in touches)
+        {
+            SortedSet<ulong> blocks = [];
+            foreach ((ulong number, _) in touched)
+            {
+                blocks.Add(number - 1);
+                blocks.Add(number);
+                if (number < head) blocks.Add(number + 1);
+            }
+            foreach (ulong number in blocks)
+            {
+                (bool expectedFound, string? expected) = StateAt(touched, number);
+                (bool found, JsonElement? entity) = chain.EntityAt(key, number);
+                asked++;
+                if (found != expectedFound || entity?.GetRawText() != expected) wrong.Add($"{key} at block {number}: found {found} {entity?.GetRawText()}, expected {expectedFound} {expected}");
+            }
+        }
+        Assert.That(wrong, Is.Empty, $"{wrong.Count} of {asked} answers for {touches.Count} entities differ");
 
         // At the head, the archive and GolemDB agree.
-        JsonElement live = chain.Rpc("arkiv_debugEntityExists", $"[\"{key}\"]");
-        (bool atHead, JsonElement? archived) = chain.EntityAt(key, 700);
-        using (Assert.EnterMultipleScope())
+        foreach (Hash256 key in new[] { touches.First().Key, updated!, removed! })
         {
-            Assert.That(atHead, Is.True);
-            Assert.That(live.GetProperty("result").GetBoolean(), Is.EqualTo(archived is not null));
+            JsonElement live = chain.Rpc("arkiv_debugEntityExists", $"[\"{key}\"]");
+            Assert.That(live.GetProperty("result").GetBoolean(), Is.EqualTo(StateAt(touches[key], head).Json is not null), $"entity {key} at the head");
+        }
+
+        static (bool Found, string? Json) StateAt(List<(ulong Number, byte[]? Json)> touched, ulong number)
+        {
+            (bool found, string? json) = (false, null);
+            foreach ((ulong at, byte[]? snapshot) in touched)
+            {
+                if (at > number) break;
+                (found, json) = (true, snapshot is null ? null : System.Text.Encoding.UTF8.GetString(snapshot));
+            }
+            return (found, json);
         }
     }
 
@@ -1590,7 +1629,9 @@ public class ArkivChainTests
         File.WriteAllText(Path.Combine(source, "data"), "x");
         string destination = source + suffix.Replace('/', Path.DirectorySeparatorChar);
 
-        Assert.Throws<IOException>(() => ArkivChain.CopyDirectory(source, destination));
+        // Refused by the copy's own check, by its message: copying a file onto itself fails with an IOException too.
+        Assert.That(() => ArkivChain.CopyDirectory(source, destination), Throws.TypeOf<IOException>()
+            .With.Message.EqualTo($"Arkiv: refusing to copy {source} to {destination}, which is the source itself or lies inside it"));
 
         Assert.That(Directory.GetFileSystemEntries(source).Select(Path.GetFileName), Is.EqualTo(new[] { "data" }));
         ArkivChain.CopyDirectory(source, source + "-sibling");
@@ -2168,11 +2209,9 @@ public class ArkivChainTests
 
         Assert.That(chain.ServedCopy(5), Is.Null);
         Assert.That(() => probe.Calls, Is.EqualTo(1).After(10_000, 10));
-        // Returns once the worker has released the execution lock; the worker can finish, and update its charge, later.
-        _ = chain.Account(Address.Zero);
         using (Assert.EnterMultipleScope())
         {
-            Assert.That(RequestsStartNoCopy(chain, 5, probe, 1), Is.True, "a burst after the failure starts no copy");
+            Assert.That(RequestsStartNoCopy(chain, 5, probe, 1), Is.True, "a request after the failure starts no copy");
             Assert.That(ServedEntries(), Is.Empty, "refused before anything was copied");
         }
 
@@ -2210,10 +2249,9 @@ public class ArkivChainTests
         {
             Assert.That(chain.ServedCopy(10), Is.Null);
             Assert.That(() => probe.Calls, Is.EqualTo(2).After(10_000, 10));
-            _ = chain.Account(Address.Zero); // the worker has released the execution lock
             using (Assert.EnterMultipleScope())
             {
-                Assert.That(RequestsStartNoCopy(chain, 10, probe, 2), Is.True, "a burst after the failure starts no copy");
+                Assert.That(RequestsStartNoCopy(chain, 10, probe, 2), Is.True, "a request after the failure starts no copy");
                 Assert.That(ServedEntries(), Is.EquivalentTo(new[] { $"{5:D12}-{B(5).Hash}", $"{5:D12}-{B(5).Hash}.label" }), "no partial copy is left");
                 Assert.That(chain.ServedCopy(5), Is.SameAs(first), "the earlier copy is still served");
             }
@@ -2236,14 +2274,17 @@ public class ArkivChainTests
 
         Parallel.For(0, 8, _ => chain.ServedCopy(5));
         Assert.That(() => probe.Calls, Is.EqualTo(1).After(10_000, 10));
+        Task first = CopyWorker(chain);
         Parallel.For(0, 8, _ => chain.ServedCopy(5));
         spaceChecked.Set();
 
         // Every copy started logs when it is served, a later one too: it finds the first one's directory and reuses it.
         Assert.That(() => chain.ServedCopy(5), Is.Not.Null.After(60_000, 50));
+        AwaitWorker(first);
         using (Assert.EnterMultipleScope())
         {
-            Assert.That(SpinWait.SpinUntil(() => ServingMessages(logger) > 1, 1_000), Is.False, "one copy for all the requests");
+            // A request sets the worker of any copy it starts before it returns: none after the first started another.
+            Assert.That(CopyWorker(chain), Is.SameAs(first), "one copy for all the requests");
             Assert.That(ServingMessages(logger), Is.EqualTo(1));
             Assert.That(probe.Calls, Is.EqualTo(1));
         }
@@ -2631,9 +2672,17 @@ public class ArkivChainTests
         return RabdiFixture.OpenChain(config, new InitConfig { BaseDbPath = _directory }, _db, tree, logManager, probe.Probe).FollowedBy(tree, _tree);
     }
 
-    /// <summary>Asks for a copy at <paramref name="minNumber"/> for a second; true when no copy was started meanwhile.</summary>
-    private static bool RequestsStartNoCopy(ArkivChain chain, ulong minNumber, SpaceProbe probe, int callsBefore) =>
-        !SpinWait.SpinUntil(() => chain.ServedCopy(minNumber) is not null || probe.Calls > callsBefore, 1_000);
+    /// <summary>
+    /// Asks for a copy at <paramref name="minNumber"/> once the copy worker started last has finished; true when the
+    /// request served none and started none. A request decides whether to start a copy, and sets its worker, before it
+    /// returns, so one request after the worker is done shows it: while a worker runs, no request starts another.
+    /// </summary>
+    private static bool RequestsStartNoCopy(ArkivChain chain, ulong minNumber, SpaceProbe probe, int callsBefore)
+    {
+        Task last = CopyWorker(chain);
+        AwaitWorker(last);
+        return chain.ServedCopy(minNumber) is null && ReferenceEquals(CopyWorker(chain), last) && probe.Calls == callsBefore;
+    }
 
     private string[] ServedEntries()
     {

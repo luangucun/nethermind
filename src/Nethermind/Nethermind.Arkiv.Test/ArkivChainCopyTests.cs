@@ -568,6 +568,47 @@ public sealed class ArkivChainCopyTests
         }
     }
 
+    private const string ItsReopen = "its reopen", ItsRecovery = "its recovery";
+
+    [TestCase(ItsReopen, TestName = "A_rollback_that_fails_after_a_failed_swap_is_tried_again_at_the_next_import(its reopen)")]
+    [TestCase(ItsRecovery, TestName = "A_rollback_that_fails_after_a_failed_swap_is_tried_again_at_the_next_import(its recovery)")]
+    public void A_rollback_that_fails_after_a_failed_swap_is_tried_again_at_the_next_import(string failing)
+    {
+        HookLogger logger = new();
+        MemDb db = new();
+        (ArkivChain chain, Block fork) = ImportWithCopies(db, logs: logger.Manager);
+        string staging = chain.StoreDirectory + ".restore-staging";
+        bool faulty = true;
+        // The restored store fails to open as the swap reopens it, and the rollback fails too: in its own reopen, or in
+        // its recovery, which a directory left at the staging's name refuses.
+        logger.OnInfo = text =>
+        {
+            if (!faulty || !text.StartsWith("Arkiv store at", StringComparison.Ordinal)) return;
+            if (failing == ItsRecovery) Directory.CreateDirectory(staging);
+            throw new IOException("injected open failure");
+        };
+        using (chain)
+        {
+            Assert.That(() => chain.Execute(fork, commit: true), Throws.TypeOf<IOException>().With.Message.EqualTo("injected open failure"));
+            Assert.That(chain.Handle, Is.Zero, "the store is closed");
+            string cause = failing == ItsReopen ? "injected open failure" : "has both an installed candidate and a staging directory";
+            Assert.That(() => chain.Execute(fork, commit: true), Throws.TypeOf<IOException>()
+                .With.Message.StartsWith("Arkiv: the store has been closed since a failed swap could not be rolled back").And.Message.Contains(cause),
+                "tried again while the fault lasts, with an error that names the failed rollback");
+
+            // Once the fault has cleared, the next import puts the old store back, reopens it, and restores the copy again.
+            faulty = false;
+            if (failing == ItsRecovery) Directory.Delete(staging, recursive: true);
+            Assert.That(chain.Execute(fork, commit: true).StateRoot, Is.EqualTo(B(101).StateRoot!));
+            using (Assert.EnterMultipleScope())
+            {
+                Assert.That((chain.Head, NativeTag(chain)), Is.EqualTo(((101UL, fork.Hash!), fork.Hash!)));
+                Assert.That(db[RestoreJournalKey], Is.Null);
+                Assert.That(Directory.Exists(staging) || Directory.Exists(chain.StoreDirectory + ".restore-backup"), Is.False);
+            }
+        }
+    }
+
     [Test]
     public void A_store_copy_holding_another_block_is_refused_before_the_live_store_changes()
     {
@@ -593,6 +634,33 @@ public sealed class ArkivChainCopyTests
             Assert.That(Directory.Exists(reopened.StoreDirectory + ".restore-staging") || Directory.Exists(reopened.StoreDirectory + ".restore-backup"), Is.False);
         }
         Assert.That(reopened.Execute(B(121), commit: true).StateRoot, Is.EqualTo(B(121).StateRoot!));
+    }
+
+    [Test]
+    public void A_store_copy_holding_a_sibling_of_its_block_is_refused_and_an_older_copy_restored()
+    {
+        LevelLogger logger = new();
+        (ArkivChain chain, Block fork) = ImportWithCopies(new MemDb(), logs: logger.Manager);
+        using (chain)
+        {
+            // A sibling of block 100 (the same contents under another hash, so the same state root), followed from the
+            // copy at 50, leaves the copy at 100 holding it. That copy is then put under block 100's name.
+            Block sibling = RabdiFixture.Sibling(B(100));
+            _tree[sibling.Hash!] = sibling;
+            chain.Execute(sibling, commit: true);
+            string copy = Path.Combine(_directory, "store.checkpoints", $"{100:D12}-{B(100).Hash}");
+            Directory.Move(CheckpointAt(100), copy);
+
+            // A fork off block 100 finds the copy by its name, and its root is block 100's; but the block its store holds
+            // is not block 100, so it is refused, and the copy at 50 is restored and replayed instead.
+            Assert.That(chain.Execute(fork, commit: true).StateRoot, Is.EqualTo(B(101).StateRoot!));
+            using (Assert.EnterMultipleScope())
+            {
+                Assert.That((chain.Head, NativeTag(chain)), Is.EqualTo(((101UL, fork.Hash!), fork.Hash!)));
+                Assert.That(logger.LevelsOf($"checkpoint store at {copy} could not be prepared or validated; trying an older store copy"), Is.EqualTo(new[] { "Warn" }));
+                Assert.That(logger.LevelsOf($"checkpoint store head {sibling.Hash} is not the persisted head of checkpoint {B(100).Hash}"), Is.EqualTo(new[] { "Warn" }));
+            }
+        }
     }
 
     [Test]
@@ -1122,6 +1190,59 @@ public sealed class ArkivChainCopyTests
             follow(B(9).Hash!);
         }
         AwaitWorker(server);
+    }
+
+    [Test]
+    public void A_served_copy_published_again_is_labelled_with_that_publication_and_a_start_finds_it_published_last()
+    {
+        Block other = RabdiFixture.Sibling(B(10)), off = RabdiFixture.Sibling(B(9));
+        _tree[other.Hash!] = other;
+        _tree[off.Hash!] = off;
+        Hash256 tip = B(10).Hash!;
+        IBlockTree tree = RabdiFixture.BlockTreeOver(_tree).WithCanonicalTip(_tree, () => tip);
+        tree.Head.Returns(_ => _tree.GetValueOrDefault(tip));
+        ArkivConfig config = RabdiFixture.Config(_directory, checkpointInterval: 5);
+        config.ServedCopyAge = 0;
+        InitConfig init = new() { BaseDbPath = _directory };
+        MemDb db = new();
+        string served = Path.Combine(_directory, "store.served");
+        using (ArkivChain server = RabdiFixture.OpenChain(config, init, db, tree))
+        {
+            for (int n = 1; n <= 10; n++) server.Execute(B(n), commit: true);
+            WaitForCopy(server, 10);
+            tip = other.Hash!;
+            server.Execute(other, commit: true);
+            Assert.That(WaitForCopy(server, 10).Hash, Is.EqualTo(other.Hash));
+
+            // A copy is asked for while neither copy is on the chain followed. Before it starts, the store is brought back
+            // to block 10, followed again, which already has a copy: that copy is published again.
+            tip = off.Hash!;
+            lock (ExecutionLock(server))
+            {
+                Assert.That(server.ServedCopy(10), Is.Null);
+                server.PrepareBuild(B(11).Header);
+                tip = B(10).Hash!;
+            }
+            AwaitWorker(server);
+            Assert.That(server.ServedCopy(10)?.Hash, Is.EqualTo(B(10).Hash));
+        }
+        string republished = File.ReadAllText(Path.Combine(served, $"{10:D12}-{B(10).Hash}.label"));
+        string before = File.ReadAllText(Path.Combine(served, $"{10:D12}-{other.Hash}.label"));
+
+        // After a start, the copy published again is the one published last: the next copy keeps it and removes the other.
+        tip = B(11).Hash!;
+        using ArkivChain reopened = RabdiFixture.OpenChain(config, init, db, tree);
+        reopened.Execute(B(11), commit: true);
+        Assert.That(reopened.ServedCopy(11), Is.Null);
+        AwaitWorker(reopened);
+        using (Assert.EnterMultipleScope())
+        {
+            Assert.That(republished, Is.EqualTo($"{B(10).Hash}\n3\n"), "its block, and the number of the publication that made it the newest again");
+            Assert.That(before, Is.EqualTo($"{other.Hash}\n2\n"));
+            Assert.That(reopened.ServedCopy(11)?.Hash, Is.EqualTo(B(11).Hash));
+            Assert.That(ServedNames(served), Is.EquivalentTo(CopyNames(B(10), B(11))), "the next copy keeps the one published last before it");
+            Assert.That(File.ReadAllText(Path.Combine(served, $"{11:D12}-{B(11).Hash}.label")), Is.EqualTo($"{B(11).Hash}\n4\n"));
+        }
     }
 
     [Test]
